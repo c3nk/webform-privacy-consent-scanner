@@ -41,7 +41,7 @@ npm install
 
 # 3. (İsteğe bağlı) Playwright'i yükleyin (dinamik mod için)
 npm install -D playwright
-npx playwright install
+npx playwright install chromium
 ```
 
 ### Yapılandırma
@@ -99,6 +99,21 @@ node scanner.mjs --input urls.txt --cmp
 # Dinamik + CMP
 node scanner.mjs --input urls.txt --dynamic --cmp
 ```
+
+`--cmp` tek başına statik HTML içindeki CMP imzalarını tespit eder ve
+Playwright başlatmaz. JavaScript ile yüklenen içerik veya consent sonrası
+gelen içerik için `--dynamic --cmp` kullanın.
+
+### Özel yapılandırma
+
+Varsayılan pattern dosyasını değiştirmek için:
+
+```bash
+node scanner.mjs --input urls.txt --config ./my-form-detection.json
+```
+
+`--config` verilmezse önce çalışma dizinindeki `form-detection-config.json`,
+sonra paketin içindeki varsayılan config kullanılır.
 
 ### Performans Ayarları
 ```bash
@@ -254,7 +269,7 @@ Error: Executable doesn't exist at /path/to/chromium
 
 **Çözüm:**
 ```bash
-npx playwright install
+npx playwright install chromium
 ```
 
 #### 2. Config Dosyası Hatası

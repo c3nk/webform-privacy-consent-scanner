@@ -5,9 +5,11 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import pLimit from 'p-limit';
 import { normalizeUrl, globMatch, parseCollectorPatterns, extractContext } from './lib/patterns.mjs';
+import { mergeDetectionResults } from './lib/detection.mjs';
 
 const argv = process.argv.slice(2);
 const getArg = (name, def = undefined) => {
@@ -19,42 +21,44 @@ const getArg = (name, def = undefined) => {
 
 const input = getArg('input');
 const out = getArg('out');
+const configArg = getArg('config');
 const concurrency = parseInt(getArg('concurrency', '8'), 10);
 const timeoutMs = parseInt(getArg('timeout', '15000'), 10);
-const dynamicFlag = !!getArg('dynamic', false);
+const asBoolean = (value, defaultValue = false) => {
+  if (value === undefined) return defaultValue;
+  if (typeof value === 'boolean') return value;
+  return !['false', '0', 'no', 'off'].includes(String(value).toLowerCase());
+};
+const dynamicFlag = asBoolean(getArg('dynamic', false));
 const dynamicWaitMs = parseInt(getArg('wait', '6000'), 10);
-const cmpFlag = !!getArg('cmp', false);
+const cmpFlag = asBoolean(getArg('cmp', false));
 const collectorsArg = getArg('collectors', '');
-
-// Generate timestamp for output files if not specified
-function generateTimestampedFilename(baseName) {
-  const now = new Date();
-  const timestamp = now.toISOString().replace(/[:.]/g, '-').slice(0, -5); // YYYY-MM-DDTHH-MM-SS format
-  const extension = baseName.split('.').pop();
-  const nameWithoutExt = baseName.replace('.' + extension, '');
-  return `${nameWithoutExt}_${timestamp}.${extension}`;
-}
 
 // Determine output filenames
 let outputCsv, outputJson;
 if (out) {
-  outputCsv = out;
-  outputJson = out.replace(/\.csv$/i, '.json');
+  outputCsv = /\.csv$/i.test(out) ? out : `${out}.csv`;
+  outputJson = outputCsv.replace(/\.csv$/i, '.json');
 } else {
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, -5);
   outputCsv = `results_${timestamp}.csv`;
   outputJson = `results_${timestamp}.json`;
 }
 
+const usage = 'Usage: node scanner.mjs --input urls.txt [--out results.csv] [--config form-detection-config.json] [--concurrency 8] [--timeout 15000] [--dynamic] [--wait 6000] [--cmp] [--collectors "pattern1/*,pattern2/*"]';
+if (argv.includes('--help') || argv.includes('-h')) {
+  console.log(usage);
+  console.log('Note: If --out is not specified, files will be saved with a timestamp.');
+  process.exit(0);
+}
 if (!input) {
-  console.error('Usage: node scanner.mjs --input urls.txt [--out results.csv] [--concurrency 8] [--timeout 15000] [--dynamic] [--wait 6000] [--cmp] [--collectors "pattern1/*,pattern2/*"]');
+  console.error(usage);
   console.error('Note: If --out is not specified, files will be saved with timestamp (e.g., results_2024-12-19T14-30-22.csv)');
   process.exit(1);
 }
 
 // Prepare patterns from config (will be loaded in main)
 let patterns = {};
-let cmpPatterns = [];
 let collectorPatterns = [];
 let globalConfig = null; // Global config for fetchDynamic
 
@@ -63,6 +67,14 @@ let globalConfig = null; // Global config for fetchDynamic
 function truncate(s, n = 220) { return s.length > n ? s.slice(0, n) + '…' : s; }
 
 async function fetchStatic(url) {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(url);
+    if (!['http:', 'https:'].includes(parsedUrl.protocol)) throw new Error('only HTTP(S) URLs are supported');
+  } catch (err) {
+    return { status: 0, text: '', error: `invalid_url: ${err.message}` };
+  }
+
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -94,6 +106,7 @@ async function fetchStatic(url) {
       const { spawn } = await import('child_process');
       const curl = spawn('curl', [
         '-s', '-L', '--max-time', Math.ceil(timeoutMs / 1000).toString(),
+        '-w', '\n__WEBFORM_SCANNER_STATUS__%{http_code}',
         '-H', 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36',
         '-H', 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         '-H', 'Accept-Language: en-US,en;q=0.9',
@@ -114,8 +127,12 @@ async function fetchStatic(url) {
       return new Promise((resolve) => {
         curl.on('close', (code) => {
           if (code === 0 && output) {
-            console.log(`CURL_FALLBACK_SUCCESS for ${url}: ${output.length} bytes`);
-            resolve({ status: 200, text: output, contentType: 'text/html' });
+            const marker = '__WEBFORM_SCANNER_STATUS__';
+            const markerIndex = output.lastIndexOf(marker);
+            const text = markerIndex >= 0 ? output.slice(0, markerIndex).replace(/\n$/, '') : output;
+            const status = markerIndex >= 0 ? Number.parseInt(output.slice(markerIndex + marker.length), 10) || 0 : 0;
+            console.log(`CURL_FALLBACK_SUCCESS for ${url}: ${text.length} bytes (status ${status})`);
+            resolve({ status, text, contentType: 'text/html' });
           } else {
             console.log(`CURL_FALLBACK_FAILED for ${url}: exit code ${code}, error: ${errorOutput}`);
             resolve({ status: 0, text: '', error: `fetch failed: ${errorMsg}, curl fallback failed: ${errorOutput}` });
@@ -141,16 +158,17 @@ async function fetchDynamic(url) {
   let pw;
   try {
     pw = await import('playwright');
-  } catch (e) {
+  } catch {
     console.log('⚠️  Playwright not installed, falling back to static mode');
     console.log('💡 Tip: Install Playwright for dynamic scanning: npm i -D playwright && npx playwright install');
     return { status: 0, text: '', error: 'playwright_not_available' };
   }
   const { chromium } = pw;
   let browser;
+  let ctx;
   try {
     browser = await chromium.launch({ headless: true });
-    const ctx = await browser.newContext({
+    ctx = await browser.newContext({
       viewport: { width: 1366, height: 900 },
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36'
     });
@@ -172,17 +190,14 @@ async function fetchDynamic(url) {
               if (isVisible) {
                 await element.click();
                 console.log(`Clicked consent button: ${selector}`);
-                await delay(1000); // Wait for consent to be processed
+                await delay(250); // Give the CMP callback a chance to run.
                 break;
               }
             }
-          } catch (e) {
+          } catch {
             // Continue to next selector
           }
         }
-
-        // Wait a bit more after consent handling
-        await delay(2000);
 
                 // Enhanced CMP detection for GTM and Efilli
         console.log('CMP_START');
@@ -225,7 +240,7 @@ async function fetchDynamic(url) {
             });
 
             // Wait for Efilli to initialize and show consent UI
-            await delay(2000);
+            await delay(500);
 
             // Check for Efilli-specific consent elements
             const efilliSelectors = [
@@ -255,18 +270,15 @@ async function fetchDynamic(url) {
                     console.log(`Found visible consent element: ${selector}`);
                     await element.click();
                     console.log(`Clicked consent button: ${selector}`);
-                    await delay(1500); // Wait for consent to be processed
+                    await delay(500); // Wait for consent to be processed
                     break;
                   }
                 }
-              } catch (e) {
+              } catch {
                 // Continue to next selector
               }
             }
           }
-
-          // Additional wait for any dynamic content
-          await delay(2000);
 
         } catch (cmpError) {
           console.log(`Enhanced CMP detection failed: ${cmpError.message}`);
@@ -276,12 +288,12 @@ async function fetchDynamic(url) {
     await delay(dynamicWaitMs);
     const html = await page.content();
     const status = resp ? resp.status() : 0;
-    await ctx.close();
-    await browser.close();
     return { status, text: html, contentType: 'text/html' };
   } catch (err) {
-    try { if (browser) await browser.close(); } catch {}
     return { status: 0, text: '', error: String(err && err.message || err) };
+  } finally {
+    try { if (ctx) await ctx.close(); } catch {}
+    try { if (browser) await browser.close(); } catch {}
   }
 }
 
@@ -293,13 +305,15 @@ function toCsvRow(values) {
   }).join(',');
 }
 
-import * as cheerio from 'cheerio'; // reserved for future selectors if needed
-
 async function main() {
   // Load configuration
   let config;
   try {
-    const configPath = path.resolve(process.cwd(), 'form-detection-config.json');
+    const packageConfigPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'form-detection-config.json');
+    const cwdConfigPath = path.resolve(process.cwd(), 'form-detection-config.json');
+    const configPath = configArg
+      ? path.resolve(process.cwd(), configArg)
+      : fs.existsSync(cwdConfigPath) ? cwdConfigPath : packageConfigPath;
     const configContent = await fs.promises.readFile(configPath, 'utf8');
     config = JSON.parse(configContent);
     globalConfig = config; // Set global config for fetchDynamic
@@ -317,10 +331,6 @@ async function main() {
         .map(p => new RegExp(p.pattern, 'i'));
     }
   }
-
-  // Prepare CMP patterns
-  cmpPatterns = config.cmp.enabled ?
-    config.cmp.patterns.map(p => new RegExp(p.pattern, 'i')) : [];
 
   // Prepare collector patterns (CLI takes precedence over config)
   if (collectorsArg) {
@@ -443,8 +453,10 @@ async function main() {
     ];
 
     for (const { selector, relation } of elementTypes) {
-      // Simple regex-based extraction (since we don't have DOM parser)
-      const regex = new RegExp(`${selector.replace('[', '\\[').replace(']', '\\]')}[^>]*>`, 'gi');
+      // Simple regex-based extraction (since we don't have DOM parser).
+      // The selector notation is e.g. `a[href]`, while the HTML is `<a href>`.
+      const tagName = selector.split('[')[0];
+      const regex = new RegExp(`<${tagName}\\b[^>]*>`, 'gi');
       const matches = hay.match(regex) || [];
 
       for (const match of matches) {
@@ -522,12 +534,17 @@ async function main() {
 
       if (!href || href.startsWith('#') || href.startsWith('javascript:') || href.startsWith('mailto:')) continue;
 
-      // Normalize URL
-      const baseUrl = new URL(url);
+      // Normalize URL. Invalid input rows should be reported, not abort the scan.
+      let baseUrl;
+      try {
+        baseUrl = new URL(url);
+      } catch {
+        continue;
+      }
       let absoluteUrl;
       try {
         absoluteUrl = new URL(href, baseUrl);
-      } catch (e) {
+      } catch {
         continue; // Invalid URL
       }
 
@@ -586,27 +603,38 @@ async function main() {
   const start = Date.now();
   const listRaw = await fs.promises.readFile(path.resolve(process.cwd(), input), 'utf8');
   const urls = listRaw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    throw new Error('--concurrency must be a positive integer');
+  }
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1) {
+    throw new Error('--timeout must be a positive integer');
+  }
+  if (!Number.isInteger(dynamicWaitMs) || dynamicWaitMs < 0) {
+    throw new Error('--wait must be a non-negative integer');
+  }
   const limit = pLimit(concurrency);
 
   const headers = ['url','method','status','is_target_website_form','is_yourcompany_form','is_example_form','is_google_form','is_hubspot_form','is_microsoft_form','is_formstack_form','detected_types','evidence','has_cmp','cmp_vendor','cmp_evidence','collectors_detected','collector_link_count','collector_embed_count','linked_forms_detected','linked_forms_count','note'];
-  const rows = [toCsvRow(headers)];
-  const resultsJson = [];
+  const rows = new Array(urls.length);
+  const resultsJson = new Array(urls.length);
 
   let idx = 0;
-  const tasks = urls.map(url => limit(async () => {
+  const tasks = urls.map((url, resultIndex) => limit(async () => {
     const n = ++idx;
     const st = await fetchStatic(url);
     let det = detect(st.text, url);
     let method = 'static';
     let note = st.error ? `static_error: ${st.error}` : '';
-    const shouldUseDynamic = (det.detected_types.length === 0 && dynamicFlag) || cmpFlag;
+    // CMP detection is available in static mode. Dynamic rendering is opt-in;
+    // when both flags are present it also refreshes CMP/banner-driven content.
+    const shouldUseDynamic = dynamicFlag && (det.detected_types.length === 0 || cmpFlag);
     console.log(`[${n}/${urls.length}] ${url} -> ${shouldUseDynamic ? 'will use dynamic' : 'static only'} (${cmpFlag ? 'CMP enabled' : 'CMP disabled'})`);
 
     if (shouldUseDynamic) {
       const dy = await fetchDynamic(url);
       const det2 = detect(dy.text, url);
-      if (det2.detected_types.length > 0) {
-        det = det2;
+      if (!dy.error) {
+        det = mergeDetectionResults(det, det2);
         method = 'dynamic';
       }
       if (dy.error) {
@@ -619,7 +647,7 @@ async function main() {
       if (dy.status) st.status = dy.status;
     }
     const detectedTypes = det.detected_types.join(';');
-    rows.push(toCsvRow([
+    rows[resultIndex] = toCsvRow([
       url,
       method,
       st.status || 0,
@@ -641,8 +669,8 @@ async function main() {
       (det.linked_forms && det.linked_forms.length > 0) || false,
       (det.linked_forms && det.linked_forms.length) || 0,
       note || ''
-    ]));
-    resultsJson.push({
+    ]);
+    resultsJson[resultIndex] = {
       url,
       method,
       status: st.status || 0,
@@ -666,12 +694,12 @@ async function main() {
       linked_forms_count: (det.linked_forms && det.linked_forms.length) || 0,
       linked_forms: det.linked_forms || [],
       note
-    });
+    };
     process.stderr.write(`[${n}/${urls.length}] ${url} -> ${detectedTypes || 'none'} (${method}, ${st.status || 0})\n`);
   }));
 
   await Promise.all(tasks);
-  await fs.promises.writeFile(path.resolve(process.cwd(), outputCsv), rows.join('\n'), 'utf8');
+  await fs.promises.writeFile(path.resolve(process.cwd(), outputCsv), [toCsvRow(headers), ...rows].join('\n'), 'utf8');
   await fs.promises.writeFile(path.resolve(process.cwd(), outputJson), JSON.stringify(resultsJson, null, 2), 'utf8');
 
   const dur = ((Date.now() - start)/1000).toFixed(2);

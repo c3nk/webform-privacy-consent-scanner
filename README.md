@@ -53,7 +53,7 @@ webform-scanner --input urls.txt --dynamic --cmp
 - npm
 
 ### Optional Dependencies
-- **Playwright** (for dynamic scanning): `npm install -D playwright && npx playwright install`
+- **Playwright** (for dynamic scanning): `npm install -D playwright && npx playwright install chromium`
 
 ### Global Installation
 ```bash
@@ -65,18 +65,22 @@ npm install -g webform-privacy-consent-scanner
 git clone https://github.com/c3nk/webform-privacy-consent-scanner.git
 cd webform-privacy-consent-scanner
 npm install
+npx playwright install chromium  # Dinamik tarama için
 
 # Optional: Install Playwright for dynamic scanning
 npm install -D playwright
-npx playwright install
+npx playwright install chromium
 ```
 
 ## 🎯 Usage
 
 ### Basic Scanning
 ```bash
-# Scan URLs with CMP detection
+# Static scan with CMP detection
 webform-scanner --input urls.txt --cmp
+
+# Optional custom detection configuration
+webform-scanner --input urls.txt --config ./my-form-detection.json
 
 # Output: results_2025-01-15T10-30-00.csv
 #         results_2025-01-15T10-30-00.json
@@ -96,6 +100,12 @@ webform-scanner --input urls.txt --out my-scan-results.csv
 # Collector pattern detection (DOM analysis)
 webform-scanner --input urls.txt --collectors "forms.example.com/*,yourbrand.formstack.com/*" --cmp
 ```
+
+`--cmp` enables CMP detection during the static scan. Use `--dynamic` to load
+JavaScript-rendered content; use `--dynamic --cmp` when consent handling should
+also be performed in the browser. If `--config` is omitted, the scanner uses a
+`form-detection-config.json` in the current directory when present, otherwise
+the packaged default configuration.
 
 ### Filtering Results
 ```bash
@@ -205,11 +215,12 @@ https://www.c3nk.com/examples/forms/google.html?cmp=onetrust&mode=mock
 |--------|-------------|---------|
 | `--input <file>` | Input file with URLs | Required |
 | `--out <file>` | Output file path | `results_TIMESTAMP.csv` |
+| `--config <file>` | Detection configuration file | Packaged config (or cwd config) |
 | `--concurrency <n>` | Number of concurrent requests | `8` |
 | `--timeout <ms>` | Request timeout | `15000` |
-| `--dynamic` | Enable dynamic scanning | `false` |
+| `--dynamic` | Enable Playwright dynamic scanning | `false` |
 | `--wait <ms>` | Wait time for dynamic content (default: 6000ms) | `6000` |
-| `--cmp` | Enable CMP detection | `false` |
+| `--cmp` | Enable CMP detection; does not enable Playwright by itself | `false` |
 | `--collectors <patterns>` | Comma-separated glob patterns for link/iframe/script detection | None |
 
 ## 📈 Examples
@@ -359,9 +370,17 @@ webform-scanner --input urls.txt --cmp
 # Dinamik tarama
 webform-scanner --input urls.txt --dynamic --wait 10000 --cmp
 
+# Özel pattern yapılandırması
+webform-scanner --input urls.txt --config ./my-form-detection.json
+
 # Yüksek eşzamanlılık
 webform-scanner --input buyuk-liste.txt --concurrency 16 --timeout 20000
 ```
+
+`--cmp` tek başına statik CMP tespiti yapar; Playwright başlatmaz. JavaScript
+ile yüklenen veya consent sonrasında gelen içerik için `--dynamic --cmp`
+kullanın. `--config` verilmezse önce mevcut dizindeki, sonra paket içindeki
+`form-detection-config.json` kullanılır.
 
 ### Sonuçları Filtreleme
 ```bash

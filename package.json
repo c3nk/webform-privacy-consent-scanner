@@ -49,13 +49,14 @@
   ],
   "scripts": {
     "start": "node scanner.mjs --help",
+    "test": "node --test",
+    "lint": "eslint scanner.mjs filter.mjs lib test",
     "scan:static": "node scanner.mjs --input examples/urls.sample.txt --out examples/results.sample.csv --cmp",
-    "scan:full": "node scanner.mjs --input examples/urls.sample.txt --out examples/results.sample.csv --cmp",
+    "scan:full": "node scanner.mjs --input examples/urls.sample.txt --out examples/results.sample.csv --dynamic --cmp",
     "filter": "node filter.mjs --input results.json --attr is_google_form --value true",
     "prepare": "node -e \"console.log('Ready')\""
   },
   "dependencies": {
-    "cheerio": "^1.0.0",
     "p-limit": "^7.1.1"
   },
   "devDependencies": {

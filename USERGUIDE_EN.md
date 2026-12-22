@@ -40,7 +40,7 @@ npm install
 
 # 3. (Optional) Install Playwright for dynamic mode
 npm install -D playwright
-npx playwright install
+npx playwright install chromium
 ```
 
 ### Configuration
@@ -98,6 +98,21 @@ node scanner.mjs --input urls.txt --cmp
 # Dynamic + CMP
 node scanner.mjs --input urls.txt --dynamic --cmp
 ```
+
+`--cmp` alone performs static CMP detection and does not start Playwright.
+Use `--dynamic --cmp` when JavaScript-rendered or consent-gated content must
+be loaded in a browser.
+
+### Custom configuration
+
+Use a custom detection pattern file with:
+
+```bash
+node scanner.mjs --input urls.txt --config ./my-form-detection.json
+```
+
+Without `--config`, the scanner first checks the current directory for
+`form-detection-config.json`, then falls back to the packaged default.
 
 ### Performance Settings
 ```bash
@@ -253,7 +268,7 @@ Error: Executable doesn't exist at /path/to/chromium
 
 **Solution:**
 ```bash
-npx playwright install
+npx playwright install chromium
 ```
 
 #### 2. Config File Error
